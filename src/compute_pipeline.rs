@@ -38,16 +38,22 @@
 use bytemuck;
 use wgpu::util::DeviceExt as _;
 
-use crate::gpu_context::GpuContext;
-
+/// Run Sobel edge detection on the GPU.
+///
+/// `device` and `queue` are passed in rather than created here so that the
+/// caller (e.g. `Gpu::process_sobel`) can hold a long-lived context and reuse
+/// it across multiple calls, paying the expensive wgpu initialisation cost
+/// only once.
+///
+/// Both `device` and `queue` are owned values so this function's Future is
+/// `'static` — no lifetime hazards across `.await` points.
 pub async fn run_sobel_gpu(
+    device: wgpu::Device,
+    queue:  wgpu::Queue,
     pixels: Vec<u8>,
     width:  u32,
     height: u32,
 ) -> Result<Vec<u8>, String> {
-    // Bring up the GPU connection (Instance → Adapter → Device + Queue)
-    let GpuContext { device, queue } = GpuContext::new().await?;
-
     let pixel_count = (width * height) as usize;
     let buf_size    = (pixel_count * std::mem::size_of::<u32>()) as u64;
 

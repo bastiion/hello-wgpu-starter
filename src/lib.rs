@@ -1,21 +1,20 @@
 //! # hello-wgpu-starter — lib.rs
 //!
-//! This is the WebAssembly entry point. It exposes two functions to JavaScript:
+//! This is the WebAssembly entry point. It exposes:
 //!
 //! ## `process_cpu`
 //! Runs Sobel edge detection on the **CPU**, pixel by pixel, in a single
 //! sequential loop. Fast for tiny images, but does not scale with image size.
 //!
-//! ## `process_gpu`
-//! Uploads the image to the **GPU**, dispatches a WGSL compute shader that
-//! runs one GPU thread per pixel (all in parallel), then downloads the result.
-//! On a modern GPU thousands of pixels are processed simultaneously.
+//! ## `Gpu` class
+//! A cached GPU context. Create it **once** with `await Gpu.create()` and
+//! call `await gpu.process_sobel(pixels, w, h)` for each image.
 //!
-//! Both functions accept flat RGBA byte arrays — the same format as
-//! `canvas.getImageData().data` — and return RGBA bytes in the same format.
+//! Separating initialisation from processing lets you see the true GPU
+//! compute time without paying the wgpu setup cost every run.
 //!
-//! In JavaScript, `process_gpu` is an `async function` (it returns a Promise)
-//! because wgpu GPU init and buffer readback are inherently asynchronous.
+//! Both APIs accept flat RGBA byte arrays (same format as
+//! `canvas.getImageData().data`) and return RGBA bytes.
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -122,29 +121,62 @@ pub fn process_cpu(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
     out
 }
 
-// ── GPU implementation ────────────────────────────────────────────────────────
+// ── GPU class (WASM only) ─────────────────────────────────────────────────────
+//
+// Why a class instead of a plain async function?
+//
+// The expensive part of GPU work is *initialisation*: negotiating with the
+// browser's WebGPU implementation to get a Device and Queue takes 50–300 ms.
+// The actual compute dispatch for a 1024×1024 image takes ~2–5 ms.
+//
+// By holding the Device+Queue in a JS object and calling `process_sobel`
+// repeatedly, you pay the init cost exactly once per page load.
+//
+// JavaScript usage:
+//   const gpu = await Gpu.create()          // ~200 ms, one-time
+//   const out  = await gpu.process_sobel(pixels, w, h)  // ~3 ms each call
 
-/// Sobel edge detection running on the **GPU** via wgpu + WebGPU.
-///
-/// 1. Initialise wgpu (Instance → Adapter → Device + Queue)
-/// 2. Upload the pixel data to a GPU storage buffer
-/// 3. Dispatch the WGSL compute shader — one GPU thread per pixel
-/// 4. Copy the output buffer to a CPU-readable staging buffer
-/// 5. Map the staging buffer asynchronously and read the result back
-///
-/// The function is `async` because GPU initialisation (`request_adapter`,
-/// `request_device`) and buffer readback (`map_async`) are async operations in
-/// both WebGPU (browser) and the underlying native graphics APIs.
-///
-/// In JavaScript this function becomes `async process_gpu(...)` and returns a
-/// `Promise<Uint8Array>`.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
-pub async fn process_gpu(pixels: Vec<u8>, width: u32, height: u32) -> Vec<u8> {
-    compute_pipeline::run_sobel_gpu(pixels, width, height)
-        .await
-        .unwrap_or_else(|e| {
-            log::error!("GPU processing failed: {e}");
-            // Return a black image on error so the UI doesn't break
-            vec![0u8; (width * height * 4) as usize]
-        })
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub struct Gpu {
+    ctx: gpu_context::GpuContext,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl Gpu {
+    /// Initialise the wgpu stack (Instance → Adapter → Device + Queue).
+    ///
+    /// This is the slow step (~50–300 ms). Call it **once** at page load and
+    /// cache the returned `Gpu` object for the lifetime of the session.
+    ///
+    /// Returns a `Promise<Gpu>` in JavaScript; rejects if WebGPU is unavailable.
+    pub async fn create() -> Result<Gpu, JsValue> {
+        gpu_context::GpuContext::new()
+            .await
+            .map(|ctx| Gpu { ctx })
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Run Sobel edge detection on the GPU using the **cached** device.
+    ///
+    /// This is the fast step (~2–10 ms):
+    ///   upload pixels → dispatch shader → copy → map → download
+    ///
+    /// The device and queue are cloned cheaply (Arc reference increment) so
+    /// the future can own them without borrowing from `self` across `.await`.
+    pub async fn process_sobel(&self, pixels: Vec<u8>, width: u32, height: u32) -> Vec<u8> {
+        // wgpu::Device and Queue are Arc-backed — clone is O(1).
+        // Moving the owned clones into the future avoids lifetime issues
+        // that would arise from borrowing `&self` across multiple `.await` points.
+        let device = self.ctx.device.clone();
+        let queue  = self.ctx.queue.clone();
+
+        compute_pipeline::run_sobel_gpu(device, queue, pixels, width, height)
+            .await
+            .unwrap_or_else(|e| {
+                log::error!("GPU process_sobel failed: {e}");
+                vec![0u8; (width * height * 4) as usize]
+            })
+    }
 }

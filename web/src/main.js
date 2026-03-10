@@ -1,26 +1,21 @@
 /**
  * main.js — orchestrates the CPU vs GPU comparison in the browser.
  *
- * Flow:
- *   1. Import and initialise the WASM module (compiled from Rust via wasm-pack)
- *   2. User selects an image → draw to the "original" canvas
- *   3. "Run CPU & GPU" button:
- *       a. Extract raw RGBA pixels from the canvas
- *       b. Call process_cpu() — sync Rust function, times the loop
- *       c. Call process_gpu() — async Rust/wgpu function, times the full round-trip
- *       d. Paint results onto the CPU and GPU canvases
- *       e. Display timings and speedup
+ * Key insight on timing:
+ *   wgpu initialisation (Instance → Adapter → Device + Queue) costs ~50–300 ms
+ *   and only needs to happen ONCE. The actual compute dispatch for a typical
+ *   image is ~2–10 ms. Previously both were lumped together, making GPU look
+ *   slow. Now we separate them:
+ *
+ *   Page load:  `await Gpu.create()`         ← one-time init, timed once
+ *   Per image:  `await gpu.process_sobel()`  ← pure compute, timed each run
  */
 
 // ── Import the wasm-pack output ───────────────────────────────────────────────
 //
-// wasm-pack build --target web  produces:
-//   web/pkg/hello_wgpu_starter.js          — ES module with the JS bindings
-//   web/pkg/hello_wgpu_starter_bg.wasm     — the compiled WebAssembly binary
-//
-// `init` must be called once before using any exported Rust functions.
-// vite-plugin-wasm + vite-plugin-top-level-await handle the async loading.
-import init, { process_cpu, process_gpu } from '../pkg/hello_wgpu_starter.js'
+// `Gpu`         — cached GPU context class (create once, reuse many times)
+// `process_cpu` — synchronous CPU Sobel function
+import init, { process_cpu, Gpu } from '../pkg/hello_wgpu_starter.js'
 
 // ── DOM references ────────────────────────────────────────────────────────────
 const uploadZone   = document.getElementById('upload-zone')
@@ -40,19 +35,40 @@ const footerOrig      = document.getElementById('footer-original')
 const footerCpu       = document.getElementById('footer-cpu')
 const footerGpu       = document.getElementById('footer-gpu')
 
-// Current image data — set when the user loads an image
+// ── State ─────────────────────────────────────────────────────────────────────
 let imageDataCache = null
+let gpu            = null   // Gpu instance — null until Gpu.create() resolves
+let gpuInitMs      = null   // one-time init cost, shown in the GPU panel footer
 
-// ── Initialise WASM ───────────────────────────────────────────────────────────
-//
-// `init()` fetches the .wasm binary and compiles it in the browser.
-// After this resolves, process_cpu() and process_gpu() are available.
+// ── Step 1: Load WASM module ──────────────────────────────────────────────────
 setStatus('Loading WebAssembly module…')
-
 await init()
 
-setStatus('Ready — upload an image to begin.')
-btnProcess.disabled = false   // will be re-enabled after image load
+// ── Step 2: Initialise the GPU context ───────────────────────────────────────
+//
+// `Gpu.create()` runs the expensive one-time wgpu setup:
+//   Instance → request_adapter → request_device  (~50–300 ms)
+//
+// We do this immediately after WASM loads — before the user uploads an image —
+// so the cost is hidden in page-load time, not charged to the first run.
+setStatus('Initialising GPU (Instance → Adapter → Device)…')
+footerGpu.textContent = 'Initialising…'
+
+try {
+  const t0 = performance.now()
+  gpu       = await Gpu.create()
+  gpuInitMs = (performance.now() - t0).toFixed(1)
+
+  // Show the one-time init cost in the GPU panel footer permanently
+  footerGpu.innerHTML =
+    `<span class="time">Init: ${gpuInitMs} ms</span>` +
+    `<span class="threads"> (one-time · device cached)</span>`
+
+  setStatus('Ready — upload an image to begin.')
+} catch (e) {
+  setStatus(`WebGPU unavailable: ${e}. Try Chrome 113+ or enable dom.webgpu.enabled in Firefox.`, true)
+  footerGpu.innerHTML = '<span style="color:var(--red)">WebGPU not available</span>'
+}
 
 // ── File input handling ───────────────────────────────────────────────────────
 uploadZone.addEventListener('click', () => fileInput.click())
@@ -82,13 +98,13 @@ function loadFile(file) {
   img.onload = () => {
     const { naturalWidth: w, naturalHeight: h } = img
 
-    // Draw the image onto the original canvas
+    // Draw onto the "Original" canvas
     canvasOrig.width  = w
     canvasOrig.height = h
     const ctx = canvasOrig.getContext('2d')
     ctx.drawImage(img, 0, 0)
 
-    // Cache the pixel data so we don't re-read the canvas on every run
+    // Cache pixel data so we don't re-read on every run
     imageDataCache = ctx.getImageData(0, 0, w, h)
 
     // Reset result canvases
@@ -97,10 +113,11 @@ function loadFile(file) {
 
     badgeDims.textContent       = `${w} × ${h}`
     badgeGpuThreads.textContent = `${w * h} threads`
-    footerOrig.innerHTML        = `<span class="time">${(w * h).toLocaleString()} pixels</span>`
-    footerCpu.textContent       = '—'
-    footerGpu.textContent       = '—'
-    speedupBadge.style.display  = 'none'
+    footerOrig.innerHTML =
+      `<span class="time">${(w * h).toLocaleString()} pixels</span>`
+    footerCpu.textContent = '—'
+    // Keep GPU footer showing init time — process_sobel will update it
+    speedupBadge.style.display = 'none'
 
     URL.revokeObjectURL(url)
     btnProcess.disabled = false
@@ -115,12 +132,13 @@ function loadFile(file) {
 // ── Clear ─────────────────────────────────────────────────────────────────────
 btnClear.addEventListener('click', () => {
   imageDataCache = null
-  ;[canvasOrig, canvasCpu, canvasGpu].forEach(c => {
-    c.width = 0; c.height = 0
-  })
+  ;[canvasOrig, canvasCpu, canvasGpu].forEach(c => { c.width = 0; c.height = 0 })
   footerOrig.textContent      = '—'
   footerCpu.textContent       = '—'
-  footerGpu.textContent       = '—'
+  // Restore GPU init time in footer after clearing
+  footerGpu.innerHTML = gpuInitMs
+    ? `<span class="time">Init: ${gpuInitMs} ms</span><span class="threads"> (one-time · device cached)</span>`
+    : '—'
   badgeDims.textContent       = 'no image'
   badgeGpuThreads.textContent = 'parallel threads'
   speedupBadge.style.display  = 'none'
@@ -134,100 +152,84 @@ btnClear.addEventListener('click', () => {
 btnProcess.addEventListener('click', runProcessing)
 
 async function runProcessing() {
-  if (!imageDataCache) {
-    setStatus('Load an image first.', true)
-    return
-  }
+  if (!imageDataCache) { setStatus('Load an image first.', true); return }
+  if (!gpu) { setStatus('GPU not available — check the console for details.', true); return }
 
   const { data, width, height } = imageDataCache
 
   // wasm-bindgen expects Uint8Array; ImageData.data is Uint8ClampedArray.
-  // Both have the same memory layout — a Uint8Array view over the same buffer
-  // avoids any copying.
+  // A Uint8Array view over the same buffer avoids copying.
   const pixels = new Uint8Array(data.buffer)
 
-  btnProcess.disabled = true
+  btnProcess.disabled        = true
   speedupBadge.style.display = 'none'
   setStatus('Running…')
 
   // ── CPU ────────────────────────────────────────────────────────────────────
   //
-  // process_cpu is a synchronous Rust function exposed via wasm-bindgen.
-  // It runs the sequential Sobel loop in WebAssembly.
-  // We time it with performance.now() on the JS side.
+  // process_cpu is a synchronous Rust/WASM function: it runs the sequential
+  // Sobel loop and returns when done. We measure wall-clock time around it.
   footerCpu.textContent = 'Running…'
-  const t0  = performance.now()
+  const t0        = performance.now()
   const cpuResult = process_cpu(pixels, width, height)
-  const cpuMs = performance.now() - t0
+  const cpuMs     = performance.now() - t0
 
-  // Paint CPU result onto its canvas
   paintResult(canvasCpu, cpuResult, width, height)
-  footerCpu.innerHTML = `<span class="time">${cpuMs.toFixed(1)} ms</span>
-    <span class="threads">(1 thread, sequential)</span>`
+  footerCpu.innerHTML =
+    `<span class="time">${cpuMs.toFixed(1)} ms</span>` +
+    `<span class="threads"> (1 thread · sequential loop)</span>`
 
-  setStatus('CPU done. Starting GPU…')
+  setStatus('CPU done. Dispatching GPU compute shader…')
 
   // ── GPU ────────────────────────────────────────────────────────────────────
   //
-  // process_gpu is an async Rust function — it returns a JS Promise because:
-  //   • wgpu's request_adapter / request_device are async (browser negotiation)
-  //   • buffer map_async is async (waits for GPU to finish the dispatch)
+  // gpu.process_sobel is an async Rust method. The `Gpu` object was created
+  // once at page load and cached; calling process_sobel reuses the existing
+  // Device and Queue — no re-initialisation.
   //
-  // The timing here includes the full round-trip:
-  //   upload pixels → dispatch shader → copy → map → download
+  // This timing measures only the actual GPU work:
+  //   pack pixels into u32 → upload to storage buffer →
+  //   dispatch_workgroups → copy output → map_async → download
   //
-  // Note: first call includes GPU initialisation overhead.  Subsequent calls
-  // on a cached device would be faster — this shows the worst-case latency.
-  footerGpu.textContent = 'Waiting for GPU…'
-  const t1  = performance.now()
-  const gpuResult = await process_gpu(pixels, width, height)
-  const gpuMs = performance.now() - t1
+  // The one-time init cost (shown in the GPU panel footer) is NOT included.
+  footerGpu.textContent = 'Dispatching…'
+  const t1        = performance.now()
+  const gpuResult = await gpu.process_sobel(pixels, width, height)
+  const gpuMs     = performance.now() - t1
 
-  // Paint GPU result onto its canvas
   paintResult(canvasGpu, gpuResult, width, height)
 
-  const workgroups = `${Math.ceil(width/16)} × ${Math.ceil(height/16)}`
-  footerGpu.innerHTML = `<span class="time">${gpuMs.toFixed(1)} ms</span>
-    <span class="threads">(${workgroups} workgroups, ${(width*height).toLocaleString()} threads)</span>`
+  const wgX      = Math.ceil(width  / 16)
+  const wgY      = Math.ceil(height / 16)
+  const threads  = (wgX * wgY * 256).toLocaleString()
+  footerGpu.innerHTML =
+    `<span class="time">${gpuMs.toFixed(1)} ms</span>` +
+    `<span class="threads"> (${wgX}×${wgY} workgroups · ${threads} threads)</span>` +
+    `<br><span class="threads">GPU init was ${gpuInitMs} ms (one-time, cached)</span>`
 
-  // ── Speedup badge ──────────────────────────────────────────────────────────
+  // ── Speedup ────────────────────────────────────────────────────────────────
   const speedup = cpuMs / gpuMs
   speedupBadge.textContent   = `${speedup.toFixed(1)}× speedup`
   speedupBadge.style.display = 'inline-block'
 
   setStatus(
-    `Done. CPU: ${cpuMs.toFixed(1)} ms — GPU: ${gpuMs.toFixed(1)} ms ` +
-    `(${speedup.toFixed(1)}× speedup incl. init + upload + download)`
+    `CPU: ${cpuMs.toFixed(1)} ms (sequential) — ` +
+    `GPU: ${gpuMs.toFixed(1)} ms compute + ${gpuInitMs} ms init (cached) — ` +
+    `${speedup.toFixed(1)}× speedup on pure compute`
   )
   btnProcess.disabled = false
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/**
- * Paint a flat Uint8Array of RGBA bytes onto a canvas element.
- * @param {HTMLCanvasElement} canvas
- * @param {Uint8Array}        bytes   — flat RGBA, length = width * height * 4
- * @param {number}            width
- * @param {number}            height
- */
 function paintResult(canvas, bytes, width, height) {
   canvas.width  = width
   canvas.height = height
   const ctx     = canvas.getContext('2d')
-
-  // ImageData requires Uint8ClampedArray — same layout, values are clamped to
-  // [0, 255].  We copy once here (required by the ImageData constructor).
-  const clamped = new Uint8ClampedArray(bytes)
-  const imgData = new ImageData(clamped, width, height)
-  ctx.putImageData(imgData, 0, 0)
+  // ImageData requires Uint8ClampedArray — copy once
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(bytes), width, height), 0, 0)
 }
 
-/**
- * Update the status bar.
- * @param {string}  msg
- * @param {boolean} [isError]
- */
 function setStatus(msg, isError = false) {
   statusEl.textContent = msg
   statusEl.className   = isError ? 'error' : ''
