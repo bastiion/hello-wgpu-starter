@@ -255,22 +255,25 @@ pub async fn run_sobel_gpu(
     //           backend calls our callback when the GPU finishes, which sends
     //           on the channel.  The next tick, rx.await resolves.
     let (tx, rx) =
-        futures::channel::oneshot::channel::<Result<(), wgpu::BufferAsyncError>>();
+        futures_channel::oneshot::channel::<Result<(), wgpu::BufferAsyncError>>();
 
     staging_buf.slice(..).map_async(wgpu::MapMode::Read, move |result| {
         // This closure is called by wgpu (or the browser) when the GPU is done.
         tx.send(result).ok();
     });
 
-    // Drive the GPU forward:
+    // Drive the GPU forward.
+    // wgpu 24 uses `Maintain` (PollType was introduced in a later version).
+    //   Native: Maintain::Wait blocks the thread until all submitted work is done,
+    //           so rx.await returns immediately (message already in channel).
+    //   WASM:   Maintain::Poll is a no-op — the browser WebGPU backend manages
+    //           scheduling. rx.await below yields to the JS event loop, which
+    //           lets the browser call our callback when the GPU is ready.
     #[cfg(not(target_arch = "wasm32"))]
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| format!("device.poll failed: {e:?}"))?;
+    device.poll(wgpu::Maintain::Wait);
 
-    // In WASM, poll is a no-op; we just yield to the event loop below.
     #[cfg(target_arch = "wasm32")]
-    device.poll(wgpu::PollType::Poll);
+    device.poll(wgpu::Maintain::Poll);
 
     // Wait for the mapping to complete (see platform notes above).
     rx.await

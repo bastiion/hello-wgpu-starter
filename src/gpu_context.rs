@@ -87,15 +87,20 @@ impl GpuContext {
         // `required_limits` restricts us to what's available on WebGL2-class
         // hardware (the weakest commonly supported target).  Remove / relax this
         // if you want to use advanced features on desktop GPUs.
+        // In wgpu 24 the `trace` field was removed from DeviceDescriptor.
+        // Tracing is now enabled by passing a path as the second argument to
+        // request_device; None means no trace output.
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label:             Some("hello-wgpu device"),
-                required_features: wgpu::Features::empty(),
-                required_limits:   wgpu::Limits::downlevel_webgl2_defaults()
-                                       .using_resolution(adapter.limits()),
-                memory_hints:      Default::default(),
-                trace:             wgpu::Trace::Off,
-            })
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label:             Some("hello-wgpu device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits:   wgpu::Limits::downlevel_webgl2_defaults()
+                                           .using_resolution(adapter.limits()),
+                    memory_hints:      Default::default(),
+                },
+                None, // trace path — None means disabled
+            )
             .await
             .map_err(|e| format!("Failed to open GPU device: {e}"))?;
 

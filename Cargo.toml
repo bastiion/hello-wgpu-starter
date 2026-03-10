@@ -25,8 +25,9 @@ bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 
 # oneshot channel: bridges the GPU map_async callback into async/await.
+# futures-channel is the sub-crate that actually contains channel types.
 # Works on both native and WASM.
-futures = { version = "0.3", default-features = false, features = ["channel"] }
+futures-channel = "0.3"
 
 # ── WASM-only dependencies ────────────────────────────────────────────────────
 
