@@ -1,0 +1,60 @@
+[package]
+name        = "hello-wgpu-starter"
+version     = "0.1.0"
+edition     = "2021"
+description = "Sobel edge detection — CPU vs GPU — learn wgpu compute in the browser"
+
+# cdylib  → produces the .wasm binary that wasm-pack packages
+# rlib    → lets other Rust crates depend on this (optional, harmless)
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# ── Dependencies used on every target ─────────────────────────────────────────
+
+[dependencies]
+# wgpu is the safe, cross-platform GPU API.
+# On native it targets Vulkan / Metal / DX12.
+# When compiled to wasm32-unknown-unknown it targets WebGPU in the browser.
+wgpu = "24"
+
+# bytemuck: zero-copy casting between Rust types and raw bytes.
+# Used to reinterpret &[u8] as &[u32] for buffer uploads.
+bytemuck = { version = "1", features = ["derive"] }
+
+# Logging facade — log::info!/log::error! etc.
+log = "0.4"
+
+# oneshot channel: bridges the GPU map_async callback into async/await.
+# Works on both native and WASM.
+futures = { version = "0.3", default-features = false, features = ["channel"] }
+
+# ── WASM-only dependencies ────────────────────────────────────────────────────
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# wasm-bindgen: the glue between Rust and JavaScript.
+# #[wasm_bindgen] exposes Rust functions as JS functions.
+# NOTE: the version here must be compatible with what wasm-pack bundles.
+#       If you get a version mismatch error, run: cargo update -p wasm-bindgen
+wasm-bindgen = "0.2"
+
+# wasm-bindgen-futures: lets Rust async fns return JS Promises.
+wasm-bindgen-futures = "0.4"
+
+# getrandom needs to know it's running inside a browser for WASM builds.
+# Some transitive deps (e.g. wgpu internals) require this.
+getrandom = { version = "0.2", features = ["js"] }
+
+# Better panic messages in the browser console (instead of "RuntimeError: unreachable")
+console_error_panic_hook = "0.1"
+
+# Routes log::info!/log::error! to console.log/console.error in the browser
+console_log = "1"
+
+# ── Native-only dependencies ──────────────────────────────────────────────────
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Initialises env_logger from the RUST_LOG environment variable
+env_logger = "0.11"
+
+# pollster: minimal async executor — runs async fns synchronously on native
+pollster = "0.3"

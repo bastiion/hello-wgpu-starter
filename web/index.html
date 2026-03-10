@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>hello-wgpu — Sobel Edge Detection: CPU vs GPU</title>
+  <style>
+    /* ── Reset & base ─────────────────────────────────────────────────────── */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:       #0d1117;
+      --surface:  #161b22;
+      --border:   #30363d;
+      --text:     #e6edf3;
+      --muted:    #8b949e;
+      --accent:   #58a6ff;
+      --green:    #3fb950;
+      --orange:   #d29922;
+      --red:      #f85149;
+      --radius:   8px;
+      --font:     'Segoe UI', system-ui, sans-serif;
+      --mono:     'Cascadia Code', 'Fira Code', monospace;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 15px;
+      line-height: 1.6;
+      padding: 2rem 1rem 4rem;
+    }
+
+    /* ── Layout ───────────────────────────────────────────────────────────── */
+    .container { max-width: 1200px; margin: 0 auto; }
+
+    header {
+      margin-bottom: 2rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.5rem;
+    }
+    header h1 { font-size: 1.6rem; color: var(--accent); margin-bottom: .4rem; }
+    header p  { color: var(--muted); max-width: 72ch; }
+
+    /* ── Upload zone ──────────────────────────────────────────────────────── */
+    .upload-zone {
+      border: 2px dashed var(--border);
+      border-radius: var(--radius);
+      padding: 2.5rem;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color .2s, background .2s;
+      margin-bottom: 1.5rem;
+    }
+    .upload-zone:hover,
+    .upload-zone.drag-over {
+      border-color: var(--accent);
+      background: #161b2280;
+    }
+    .upload-zone p       { color: var(--muted); margin-top: .5rem; font-size: .9rem; }
+    .upload-zone .icon   { font-size: 2.5rem; }
+
+    #file-input { display: none; }
+
+    /* ── Controls ─────────────────────────────────────────────────────────── */
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+      margin-bottom: 1.5rem;
+    }
+
+    button {
+      padding: .5rem 1.25rem;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: .95rem;
+      cursor: pointer;
+      transition: background .15s, border-color .15s;
+    }
+    button:hover:not(:disabled) { background: #21262d; border-color: var(--accent); }
+    button:disabled { opacity: .4; cursor: not-allowed; }
+
+    #btn-process {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #0d1117;
+      font-weight: 600;
+    }
+    #btn-process:hover:not(:disabled) { background: #79c0ff; }
+
+    /* ── Speedup badge ────────────────────────────────────────────────────── */
+    #speedup-badge {
+      display: none;
+      padding: .35rem .9rem;
+      border-radius: 2rem;
+      background: #1c2d1c;
+      border: 1px solid var(--green);
+      color: var(--green);
+      font-weight: 600;
+      font-size: .9rem;
+    }
+
+    /* ── Status line ──────────────────────────────────────────────────────── */
+    #status {
+      font-size: .85rem;
+      color: var(--muted);
+      min-height: 1.4em;
+    }
+    #status.error { color: var(--red); }
+
+    /* ── Canvas grid ──────────────────────────────────────────────────────── */
+    .canvas-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 1.25rem;
+      margin-top: 1.5rem;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: .65rem 1rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .panel-title {
+      font-weight: 600;
+      font-size: .95rem;
+    }
+
+    .panel-badge {
+      font-family: var(--mono);
+      font-size: .78rem;
+      padding: .2rem .55rem;
+      border-radius: 2rem;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .panel-badge.cpu  { border-color: var(--orange); color: var(--orange); }
+    .panel-badge.gpu  { border-color: var(--green);  color: var(--green);  }
+    .panel-badge.orig { border-color: var(--accent); color: var(--accent); }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      image-rendering: pixelated;
+    }
+
+    .panel-footer {
+      padding: .55rem 1rem;
+      font-family: var(--mono);
+      font-size: .82rem;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      min-height: 2.1em;
+    }
+    .panel-footer .time    { color: var(--text); font-weight: 600; }
+    .panel-footer .threads { color: var(--muted); margin-left: .5rem; }
+
+    /* ── Explainer section ────────────────────────────────────────────────── */
+    .explainer {
+      margin-top: 3rem;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
+      background: var(--surface);
+    }
+    .explainer h2 { font-size: 1.1rem; margin-bottom: 1rem; color: var(--accent); }
+    .explainer h3 { font-size: .95rem; margin: 1rem 0 .4rem; color: var(--text); }
+    .explainer p, .explainer li { color: var(--muted); font-size: .9rem; max-width: 80ch; }
+    .explainer li  { margin-left: 1.2rem; margin-bottom: .2rem; }
+    .explainer code {
+      font-family: var(--mono);
+      font-size: .85rem;
+      background: #0d1117;
+      padding: .1em .35em;
+      border-radius: 3px;
+      color: var(--accent);
+    }
+
+    /* Sobel kernel table */
+    .kernel-grid {
+      display: inline-grid;
+      grid-template-columns: repeat(3, 2.5rem);
+      gap: 2px;
+      background: #0d1117;
+      padding: .5rem;
+      border-radius: 4px;
+      margin-right: 1.5rem;
+      vertical-align: middle;
+    }
+    .kernel-cell {
+      text-align: center;
+      font-family: var(--mono);
+      font-size: .85rem;
+      padding: .2rem;
+      border-radius: 2px;
+    }
+    .kernel-cell.pos { color: var(--green);  background: #1c2d1c; }
+    .kernel-cell.neg { color: var(--red);    background: #2d1c1c; }
+    .kernel-cell.zer { color: var(--muted);  background: #1c1c2d; }
+    .kernels { margin: .75rem 0; }
+    .kernel-label { font-size: .8rem; color: var(--muted); display: block; margin-bottom: .25rem; }
+  </style>
+</head>
+<body>
+<div class="container">
+
+  <header>
+    <h1>hello-wgpu — Sobel Edge Detection: CPU vs GPU</h1>
+    <p>
+      Upload any image and compare sequential CPU processing with massively
+      parallel GPU compute via WebGPU. The Rust code running here was compiled
+      to WebAssembly with <code>wasm-pack</code>. The GPU path runs a WGSL
+      compute shader — one thread per pixel, all in parallel.
+    </p>
+  </header>
+
+  <!-- Upload -->
+  <div class="upload-zone" id="upload-zone">
+    <div class="icon">🖼️</div>
+    <strong>Click to choose an image</strong>
+    <p>or drag and drop — JPG, PNG, WebP, etc.</p>
+    <input type="file" id="file-input" accept="image/*" />
+  </div>
+
+  <!-- Controls -->
+  <div class="controls">
+    <button id="btn-process" disabled>⚡ Run CPU &amp; GPU</button>
+    <button id="btn-clear"   disabled>Clear</button>
+    <div id="speedup-badge"></div>
+    <span id="status">Loading WebAssembly module…</span>
+  </div>
+
+  <!-- Canvases -->
+  <div class="canvas-grid">
+    <div class="panel" id="panel-original">
+      <div class="panel-header">
+        <span class="panel-title">Original</span>
+        <span class="panel-badge orig" id="badge-dims">no image</span>
+      </div>
+      <canvas id="canvas-original"></canvas>
+      <div class="panel-footer" id="footer-original">—</div>
+    </div>
+
+    <div class="panel" id="panel-cpu">
+      <div class="panel-header">
+        <span class="panel-title">CPU — sequential loop</span>
+        <span class="panel-badge cpu">single thread</span>
+      </div>
+      <canvas id="canvas-cpu"></canvas>
+      <div class="panel-footer" id="footer-cpu">—</div>
+    </div>
+
+    <div class="panel" id="panel-gpu">
+      <div class="panel-header">
+        <span class="panel-title">GPU — compute shader</span>
+        <span class="panel-badge gpu" id="badge-gpu-threads">parallel threads</span>
+      </div>
+      <canvas id="canvas-gpu"></canvas>
+      <div class="panel-footer" id="footer-gpu">—</div>
+    </div>
+  </div>
+
+  <!-- Explainer -->
+  <div class="explainer">
+    <h2>How it works</h2>
+
+    <h3>The Sobel operator</h3>
+    <p>
+      For each pixel we look at its 8 neighbours and apply two 3×3 convolution
+      kernels. The kernels detect intensity changes — edges — in the horizontal
+      and vertical directions:
+    </p>
+    <div class="kernels">
+      <span class="kernel-label">Gx — vertical edges</span>
+      <div class="kernel-grid">
+        <div class="kernel-cell neg">-1</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell pos">+1</div>
+        <div class="kernel-cell neg">-2</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell pos">+2</div>
+        <div class="kernel-cell neg">-1</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell pos">+1</div>
+      </div>
+      <span class="kernel-label" style="margin-top:.75rem">Gy — horizontal edges</span>
+      <div class="kernel-grid">
+        <div class="kernel-cell neg">-1</div><div class="kernel-cell neg">-2</div><div class="kernel-cell neg">-1</div>
+        <div class="kernel-cell zer"> 0</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell zer"> 0</div>
+        <div class="kernel-cell pos">+1</div><div class="kernel-cell pos">+2</div><div class="kernel-cell pos">+1</div>
+      </div>
+    </div>
+    <p>Edge magnitude = √(Gx² + Gy²), normalised to [0, 1].</p>
+
+    <h3>Why GPU is faster</h3>
+    <p>
+      Each pixel's result depends only on its 8 neighbours — never on another
+      pixel's output. This means every pixel can be computed
+      <em>completely independently</em>. The CPU version processes them one by
+      one in a <code>for</code> loop. The GPU version dispatches one thread per
+      pixel and they all run simultaneously across thousands of shader cores.
+    </p>
+
+    <h3>The wgpu pipeline (Rust → WASM)</h3>
+    <ul>
+      <li>Image pixels are packed into a GPU <strong>storage buffer</strong></li>
+      <li>A <strong>compute pipeline</strong> is created from the WGSL shader
+          with <code>layout: None</code> (wgpu auto-infers the bind group layout)</li>
+      <li><code>dispatch_workgroups(⌈w/16⌉, ⌈h/16⌉, 1)</code> launches one
+          16×16 workgroup per tile — 256 threads each</li>
+      <li>Results are copied to a <strong>staging buffer</strong> (CPU-readable)
+          and mapped asynchronously back to JavaScript</li>
+    </ul>
+  </div>
+
+</div>
+
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>
