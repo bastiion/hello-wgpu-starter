@@ -1,21 +1,20 @@
 /**
  * main.js — orchestrates the CPU vs GPU comparison in the browser.
  *
- * Key insight on timing:
- *   wgpu initialisation (Instance → Adapter → Device + Queue) costs ~50–300 ms
- *   and only needs to happen ONCE. The actual compute dispatch for a typical
- *   image is ~2–10 ms. Previously both were lumped together, making GPU look
- *   slow. Now we separate them:
+ * Two demos, switchable via tabs:
  *
- *   Page load:  `await Gpu.create()`         ← one-time init, timed once
- *   Per image:  `await gpu.process_sobel()`  ← pure compute, timed each run
+ *  Sobel edges  — single-pass edge detection, grayscale output.
+ *                 GPU advantage: buffer caching means allocation cost is paid
+ *                 only once; subsequent runs are pure ~1 ms compute.
+ *
+ *  Box blur     — N-pass 3×3 average blur, colour output.
+ *                 GPU advantage: all N dispatches go into one command buffer;
+ *                 the CPU must loop N times sequentially. At N=10 the GPU
+ *                 is ~10× faster.
  */
 
 // ── Import the wasm-pack output ───────────────────────────────────────────────
-//
-// `Gpu`         — cached GPU context class (create once, reuse many times)
-// `process_cpu` — synchronous CPU Sobel function
-import init, { process_cpu, Gpu } from '../pkg/hello_wgpu_starter.js'
+import init, { process_cpu, process_blur_cpu, Gpu } from '../pkg/hello_wgpu_starter.js'
 
 // ── DOM references ────────────────────────────────────────────────────────────
 const uploadZone   = document.getElementById('upload-zone')
@@ -24,6 +23,9 @@ const btnProcess   = document.getElementById('btn-process')
 const btnClear     = document.getElementById('btn-clear')
 const speedupBadge = document.getElementById('speedup-badge')
 const statusEl     = document.getElementById('status')
+const blurControls = document.getElementById('blur-controls')
+const passesInput  = document.getElementById('passes')
+const passesLabel  = document.getElementById('passes-label')
 
 const canvasOrig = document.getElementById('canvas-original')
 const canvasCpu  = document.getElementById('canvas-cpu')
@@ -34,23 +36,23 @@ const badgeGpuThreads = document.getElementById('badge-gpu-threads')
 const footerOrig      = document.getElementById('footer-original')
 const footerCpu       = document.getElementById('footer-cpu')
 const footerGpu       = document.getElementById('footer-gpu')
+const labelCpu        = document.getElementById('label-cpu')
+const labelGpu        = document.getElementById('label-gpu')
+
+const explainerSobel = document.getElementById('explainer-sobel')
+const explainerBlur  = document.getElementById('explainer-blur')
 
 // ── State ─────────────────────────────────────────────────────────────────────
 let imageDataCache = null
 let gpu            = null   // Gpu instance — null until Gpu.create() resolves
 let gpuInitMs      = null   // one-time init cost, shown in the GPU panel footer
+let activeTab      = 'sobel'
 
 // ── Step 1: Load WASM module ──────────────────────────────────────────────────
 setStatus('Loading WebAssembly module…')
 await init()
 
 // ── Step 2: Initialise the GPU context ───────────────────────────────────────
-//
-// `Gpu.create()` runs the expensive one-time wgpu setup:
-//   Instance → request_adapter → request_device  (~50–300 ms)
-//
-// We do this immediately after WASM loads — before the user uploads an image —
-// so the cost is hidden in page-load time, not charged to the first run.
 setStatus('Initialising GPU (Instance → Adapter → Device)…')
 footerGpu.textContent = 'Initialising…'
 
@@ -59,7 +61,6 @@ try {
   gpu       = await Gpu.create()
   gpuInitMs = (performance.now() - t0).toFixed(1)
 
-  // Show the one-time init cost in the GPU panel footer permanently
   footerGpu.innerHTML =
     `<span class="time">Init: ${gpuInitMs} ms</span>` +
     `<span class="threads"> (one-time · device cached)</span>`
@@ -68,6 +69,64 @@ try {
 } catch (e) {
   setStatus(`WebGPU unavailable: ${e}. Try Chrome 113+ or enable dom.webgpu.enabled in Firefox.`, true)
   footerGpu.innerHTML = '<span style="color:var(--red)">WebGPU not available</span>'
+}
+
+// ── Tab switching ─────────────────────────────────────────────────────────────
+document.querySelectorAll('.tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    activeTab = btn.dataset.tab
+
+    // Update tab button styles
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'))
+    btn.classList.add('active')
+
+    // Show / hide passes slider
+    blurControls.style.display = activeTab === 'blur' ? 'flex' : 'none'
+
+    // Update panel labels
+    updatePanelLabels()
+
+    // Update explainer
+    explainerSobel.classList.toggle('active', activeTab === 'sobel')
+    explainerBlur.classList.toggle('active',  activeTab === 'blur')
+
+    // Update process button text
+    updateButtonText()
+
+    // Clear result canvases when switching tabs to avoid showing stale output
+    clearResultCanvases()
+    speedupBadge.style.display = 'none'
+    footerCpu.textContent = '—'
+    if (gpuInitMs) {
+      footerGpu.innerHTML =
+        `<span class="time">Init: ${gpuInitMs} ms</span>` +
+        `<span class="threads"> (one-time · device cached)</span>`
+    }
+  })
+})
+
+// ── Passes slider ─────────────────────────────────────────────────────────────
+passesInput.addEventListener('input', () => {
+  passesLabel.textContent = passesInput.value
+  updateButtonText()
+})
+
+function updateButtonText() {
+  if (activeTab === 'blur') {
+    btnProcess.textContent = `⚡ Run CPU & GPU (${passesInput.value} passes)`
+  } else {
+    btnProcess.textContent = '⚡ Run CPU & GPU'
+  }
+}
+
+function updatePanelLabels() {
+  if (activeTab === 'sobel') {
+    labelCpu.textContent = 'CPU — sequential loop'
+    labelGpu.textContent = 'GPU — compute shader'
+  } else {
+    labelCpu.textContent = `CPU — ${passesInput.value}-pass blur loop`
+    labelGpu.textContent = `GPU — ${passesInput.value}-pass blur (1 command buffer)`
+  }
 }
 
 // ── File input handling ───────────────────────────────────────────────────────
@@ -98,16 +157,13 @@ function loadFile(file) {
   img.onload = () => {
     const { naturalWidth: w, naturalHeight: h } = img
 
-    // Draw onto the "Original" canvas
     canvasOrig.width  = w
     canvasOrig.height = h
     const ctx = canvasOrig.getContext('2d')
     ctx.drawImage(img, 0, 0)
 
-    // Cache pixel data so we don't re-read on every run
     imageDataCache = ctx.getImageData(0, 0, w, h)
 
-    // Reset result canvases
     canvasCpu.width  = w; canvasCpu.height  = h
     canvasGpu.width  = w; canvasGpu.height  = h
 
@@ -116,7 +172,6 @@ function loadFile(file) {
     footerOrig.innerHTML =
       `<span class="time">${(w * h).toLocaleString()} pixels</span>`
     footerCpu.textContent = '—'
-    // Keep GPU footer showing init time — process_sobel will update it
     speedupBadge.style.display = 'none'
 
     URL.revokeObjectURL(url)
@@ -133,9 +188,8 @@ function loadFile(file) {
 btnClear.addEventListener('click', () => {
   imageDataCache = null
   ;[canvasOrig, canvasCpu, canvasGpu].forEach(c => { c.width = 0; c.height = 0 })
-  footerOrig.textContent      = '—'
-  footerCpu.textContent       = '—'
-  // Restore GPU init time in footer after clearing
+  footerOrig.textContent = '—'
+  footerCpu.textContent  = '—'
   footerGpu.innerHTML = gpuInitMs
     ? `<span class="time">Init: ${gpuInitMs} ms</span><span class="threads"> (one-time · device cached)</span>`
     : '—'
@@ -156,19 +210,26 @@ async function runProcessing() {
   if (!gpu) { setStatus('GPU not available — check the console for details.', true); return }
 
   const { data, width, height } = imageDataCache
-
-  // wasm-bindgen expects Uint8Array; ImageData.data is Uint8ClampedArray.
-  // A Uint8Array view over the same buffer avoids copying.
   const pixels = new Uint8Array(data.buffer)
+  const passes = parseInt(passesInput.value, 10)
 
   btnProcess.disabled        = true
   speedupBadge.style.display = 'none'
   setStatus('Running…')
 
-  // ── CPU ────────────────────────────────────────────────────────────────────
-  //
-  // process_cpu is a synchronous Rust/WASM function: it runs the sequential
-  // Sobel loop and returns when done. We measure wall-clock time around it.
+  updatePanelLabels()
+
+  if (activeTab === 'sobel') {
+    await runSobel(pixels, width, height)
+  } else {
+    await runBlur(pixels, width, height, passes)
+  }
+
+  btnProcess.disabled = false
+}
+
+async function runSobel(pixels, width, height) {
+  // ── CPU ─────────────────────────────────────────────────────────────────────
   footerCpu.textContent = 'Running…'
   const t0        = performance.now()
   const cpuResult = process_cpu(pixels, width, height)
@@ -179,19 +240,9 @@ async function runProcessing() {
     `<span class="time">${cpuMs.toFixed(1)} ms</span>` +
     `<span class="threads"> (1 thread · sequential loop)</span>`
 
-  setStatus('CPU done. Dispatching GPU compute shader…')
+  setStatus('CPU Sobel done. Dispatching GPU compute shader…')
 
-  // ── GPU ────────────────────────────────────────────────────────────────────
-  //
-  // gpu.process_sobel is an async Rust method. The `Gpu` object was created
-  // once at page load and cached; calling process_sobel reuses the existing
-  // Device and Queue — no re-initialisation.
-  //
-  // This timing measures only the actual GPU work:
-  //   pack pixels into u32 → upload to storage buffer →
-  //   dispatch_workgroups → copy output → map_async → download
-  //
-  // The one-time init cost (shown in the GPU panel footer) is NOT included.
+  // ── GPU ─────────────────────────────────────────────────────────────────────
   footerGpu.textContent = 'Dispatching…'
   const t1        = performance.now()
   const gpuResult = await gpu.process_sobel(pixels, width, height)
@@ -199,34 +250,75 @@ async function runProcessing() {
 
   paintResult(canvasGpu, gpuResult, width, height)
 
-  const wgX      = Math.ceil(width  / 16)
-  const wgY      = Math.ceil(height / 16)
-  const threads  = (wgX * wgY * 256).toLocaleString()
+  const wgX     = Math.ceil(width  / 16)
+  const wgY     = Math.ceil(height / 16)
+  const threads = (wgX * wgY * 256).toLocaleString()
   footerGpu.innerHTML =
     `<span class="time">${gpuMs.toFixed(1)} ms</span>` +
     `<span class="threads"> (${wgX}×${wgY} workgroups · ${threads} threads)</span>` +
     `<br><span class="threads">GPU init was ${gpuInitMs} ms (one-time, cached)</span>`
 
-  // ── Speedup ────────────────────────────────────────────────────────────────
-  const speedup = cpuMs / gpuMs
-  speedupBadge.textContent   = `${speedup.toFixed(1)}× speedup`
-  speedupBadge.style.display = 'inline-block'
-
-  setStatus(
+  showSpeedup(cpuMs, gpuMs,
     `CPU: ${cpuMs.toFixed(1)} ms (sequential) — ` +
-    `GPU: ${gpuMs.toFixed(1)} ms compute + ${gpuInitMs} ms init (cached) — ` +
-    `${speedup.toFixed(1)}× speedup on pure compute`
+    `GPU: ${gpuMs.toFixed(1)} ms compute + ${gpuInitMs} ms init (cached) — `
   )
-  btnProcess.disabled = false
+}
+
+async function runBlur(pixels, width, height, passes) {
+  // ── CPU ─────────────────────────────────────────────────────────────────────
+  footerCpu.textContent = 'Running…'
+  const t0        = performance.now()
+  const cpuResult = process_blur_cpu(pixels, width, height, passes)
+  const cpuMs     = performance.now() - t0
+
+  paintResult(canvasCpu, cpuResult, width, height)
+  footerCpu.innerHTML =
+    `<span class="time">${cpuMs.toFixed(1)} ms</span>` +
+    `<span class="threads"> (${passes} passes · sequential)</span>`
+
+  setStatus(`CPU blur (${passes}×) done. Dispatching GPU…`)
+
+  // ── GPU ─────────────────────────────────────────────────────────────────────
+  footerGpu.textContent = 'Dispatching…'
+  const t1        = performance.now()
+  const gpuResult = await gpu.process_blur(pixels, width, height, passes)
+  const gpuMs     = performance.now() - t1
+
+  paintResult(canvasGpu, gpuResult, width, height)
+
+  const wgX     = Math.ceil(width  / 16)
+  const wgY     = Math.ceil(height / 16)
+  const threads = (wgX * wgY * 256).toLocaleString()
+  footerGpu.innerHTML =
+    `<span class="time">${gpuMs.toFixed(1)} ms</span>` +
+    `<span class="threads"> (${passes} passes · 1 cmd buf · ${threads} threads)</span>` +
+    `<br><span class="threads">GPU init was ${gpuInitMs} ms (one-time, cached)</span>`
+
+  showSpeedup(cpuMs, gpuMs,
+    `${passes} passes — CPU: ${cpuMs.toFixed(1)} ms — GPU: ${gpuMs.toFixed(1)} ms — `
+  )
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+function showSpeedup(cpuMs, gpuMs, statusPrefix) {
+  const speedup = cpuMs / gpuMs
+  speedupBadge.textContent   = `${speedup.toFixed(1)}× speedup`
+  speedupBadge.style.display = 'inline-block'
+  setStatus(statusPrefix + `${speedup.toFixed(1)}× speedup on pure compute`)
+}
+
+function clearResultCanvases() {
+  const w = imageDataCache ? imageDataCache.width  : 0
+  const h = imageDataCache ? imageDataCache.height : 0
+  canvasCpu.width = w; canvasCpu.height = h
+  canvasGpu.width = w; canvasGpu.height = h
+}
+
 function paintResult(canvas, bytes, width, height) {
   canvas.width  = width
   canvas.height = height
-  const ctx     = canvas.getContext('2d')
-  // ImageData requires Uint8ClampedArray — copy once
+  const ctx = canvas.getContext('2d')
   ctx.putImageData(new ImageData(new Uint8ClampedArray(bytes), width, height), 0, 0)
 }
 

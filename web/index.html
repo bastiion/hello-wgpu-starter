@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>hello-wgpu — Sobel Edge Detection: CPU vs GPU</title>
+  <title>hello-wgpu — GPU Compute: CPU vs GPU</title>
   <style>
     /* ── Reset & base ─────────────────────────────────────────────────────── */
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -63,6 +63,32 @@
 
     #file-input { display: none; }
 
+    /* ── Tab bar ──────────────────────────────────────────────────────────── */
+    .tab-bar {
+      display: flex;
+      gap: .5rem;
+      margin-bottom: 1rem;
+    }
+
+    .tab {
+      padding: .4rem 1.1rem;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font-family: var(--font);
+      font-size: .9rem;
+      cursor: pointer;
+      transition: background .15s, border-color .15s, color .15s;
+    }
+    .tab:hover { border-color: var(--accent); color: var(--text); }
+    .tab.active {
+      background: #1c2d3c;
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
     /* ── Controls ─────────────────────────────────────────────────────────── */
     .controls {
       display: flex;
@@ -93,6 +119,25 @@
       font-weight: 600;
     }
     #btn-process:hover:not(:disabled) { background: #79c0ff; }
+
+    /* ── Passes slider ────────────────────────────────────────────────────── */
+    #blur-controls {
+      display: flex;
+      align-items: center;
+      gap: .75rem;
+      color: var(--muted);
+      font-size: .9rem;
+    }
+    #blur-controls input[type=range] {
+      accent-color: var(--accent);
+      width: 130px;
+    }
+    #passes-label {
+      font-family: var(--mono);
+      color: var(--accent);
+      font-weight: 600;
+      min-width: 2ch;
+    }
 
     /* ── Speedup badge ────────────────────────────────────────────────────── */
     #speedup-badge {
@@ -193,6 +238,12 @@
       color: var(--accent);
     }
 
+    /* Tab-specific explainer panels */
+    .explainer-sobel,
+    .explainer-blur { display: none; }
+    .explainer-sobel.active,
+    .explainer-blur.active  { display: block; }
+
     /* Sobel kernel table */
     .kernel-grid {
       display: inline-grid;
@@ -222,12 +273,11 @@
 <div class="container">
 
   <header>
-    <h1>hello-wgpu — Sobel Edge Detection: CPU vs GPU</h1>
+    <h1>hello-wgpu — GPU Compute: CPU vs GPU</h1>
     <p>
       Upload any image and compare sequential CPU processing with massively
       parallel GPU compute via WebGPU. The Rust code running here was compiled
-      to WebAssembly with <code>wasm-pack</code>. The GPU path runs a WGSL
-      compute shader — one thread per pixel, all in parallel.
+      to WebAssembly with <code>wasm-pack</code>. Choose a demo below.
     </p>
   </header>
 
@@ -239,10 +289,23 @@
     <input type="file" id="file-input" accept="image/*" />
   </div>
 
+  <!-- Tab bar -->
+  <div class="tab-bar">
+    <button class="tab active" data-tab="sobel">Sobel edges</button>
+    <button class="tab"        data-tab="blur" >Box blur</button>
+  </div>
+
   <!-- Controls -->
   <div class="controls">
     <button id="btn-process" disabled>⚡ Run CPU &amp; GPU</button>
     <button id="btn-clear"   disabled>Clear</button>
+
+    <!-- Passes slider — only visible in blur tab -->
+    <div id="blur-controls" style="display:none">
+      <label>Passes: <span id="passes-label">5</span></label>
+      <input type="range" id="passes" min="1" max="20" value="5" />
+    </div>
+
     <div id="speedup-badge"></div>
     <span id="status">Loading WebAssembly module…</span>
   </div>
@@ -260,7 +323,7 @@
 
     <div class="panel" id="panel-cpu">
       <div class="panel-header">
-        <span class="panel-title">CPU — sequential loop</span>
+        <span class="panel-title" id="label-cpu">CPU — sequential loop</span>
         <span class="panel-badge cpu">single thread</span>
       </div>
       <canvas id="canvas-cpu"></canvas>
@@ -269,7 +332,7 @@
 
     <div class="panel" id="panel-gpu">
       <div class="panel-header">
-        <span class="panel-title">GPU — compute shader</span>
+        <span class="panel-title" id="label-gpu">GPU — compute shader</span>
         <span class="panel-badge gpu" id="badge-gpu-threads">parallel threads</span>
       </div>
       <canvas id="canvas-gpu"></canvas>
@@ -281,47 +344,85 @@
   <div class="explainer">
     <h2>How it works</h2>
 
-    <h3>The Sobel operator</h3>
-    <p>
-      For each pixel we look at its 8 neighbours and apply two 3×3 convolution
-      kernels. The kernels detect intensity changes — edges — in the horizontal
-      and vertical directions:
-    </p>
-    <div class="kernels">
-      <span class="kernel-label">Gx — vertical edges</span>
-      <div class="kernel-grid">
-        <div class="kernel-cell neg">-1</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell pos">+1</div>
-        <div class="kernel-cell neg">-2</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell pos">+2</div>
-        <div class="kernel-cell neg">-1</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell pos">+1</div>
+    <!-- Sobel explainer (shown when sobel tab is active) -->
+    <div class="explainer-sobel active" id="explainer-sobel">
+      <h3>The Sobel operator</h3>
+      <p>
+        For each pixel we look at its 8 neighbours and apply two 3×3 convolution
+        kernels. The kernels detect intensity changes — edges — in the horizontal
+        and vertical directions:
+      </p>
+      <div class="kernels">
+        <span class="kernel-label">Gx — vertical edges</span>
+        <div class="kernel-grid">
+          <div class="kernel-cell neg">-1</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell pos">+1</div>
+          <div class="kernel-cell neg">-2</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell pos">+2</div>
+          <div class="kernel-cell neg">-1</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell pos">+1</div>
+        </div>
+        <span class="kernel-label" style="margin-top:.75rem">Gy — horizontal edges</span>
+        <div class="kernel-grid">
+          <div class="kernel-cell neg">-1</div><div class="kernel-cell neg">-2</div><div class="kernel-cell neg">-1</div>
+          <div class="kernel-cell zer"> 0</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell zer"> 0</div>
+          <div class="kernel-cell pos">+1</div><div class="kernel-cell pos">+2</div><div class="kernel-cell pos">+1</div>
+        </div>
       </div>
-      <span class="kernel-label" style="margin-top:.75rem">Gy — horizontal edges</span>
-      <div class="kernel-grid">
-        <div class="kernel-cell neg">-1</div><div class="kernel-cell neg">-2</div><div class="kernel-cell neg">-1</div>
-        <div class="kernel-cell zer"> 0</div><div class="kernel-cell zer"> 0</div><div class="kernel-cell zer"> 0</div>
-        <div class="kernel-cell pos">+1</div><div class="kernel-cell pos">+2</div><div class="kernel-cell pos">+1</div>
-      </div>
+      <p>Edge magnitude = √(Gx² + Gy²), normalised to [0, 1].</p>
+
+      <h3>Why GPU is faster (after buffer caching)</h3>
+      <p>
+        Each pixel's result depends only on its 8 neighbours — never on another
+        pixel's output. This means every pixel can be computed
+        <em>completely independently</em>. The CPU version processes them one by
+        one in a <code>for</code> loop. The GPU version dispatches one thread per
+        pixel and they all run simultaneously across thousands of shader cores.
+      </p>
+      <p>
+        GPU buffers are allocated <strong>once</strong> (on first run or image
+        resize) and reused on every call. The first run pays ~25–45 ms for
+        allocation; subsequent runs see only the ~1–3 ms compute cost.
+      </p>
     </div>
-    <p>Edge magnitude = √(Gx² + Gy²), normalised to [0, 1].</p>
 
-    <h3>Why GPU is faster</h3>
-    <p>
-      Each pixel's result depends only on its 8 neighbours — never on another
-      pixel's output. This means every pixel can be computed
-      <em>completely independently</em>. The CPU version processes them one by
-      one in a <code>for</code> loop. The GPU version dispatches one thread per
-      pixel and they all run simultaneously across thousands of shader cores.
-    </p>
+    <!-- Blur explainer (shown when blur tab is active) -->
+    <div class="explainer-blur" id="explainer-blur">
+      <h3>Multi-pass box blur</h3>
+      <p>
+        A single box blur pass replaces each pixel with the average of its 3×3
+        neighbourhood. Applying the pass N times gives progressively stronger blur.
+      </p>
+      <p>
+        The key difference between CPU and GPU here is <em>where the loop runs</em>:
+      </p>
+      <ul>
+        <li>
+          <strong>CPU</strong> — loops N times sequentially. Each pass reads one
+          buffer and writes to the other (<em>ping/pong</em>), then swaps them.
+          Work for each pass is done pixel by pixel.
+        </li>
+        <li>
+          <strong>GPU</strong> — records all N dispatches into a <em>single command
+          buffer</em> using ping-pong bind groups. The GPU executes all N passes
+          without any CPU round-trip. Only one staging-buffer readback is needed
+          regardless of N.
+        </li>
+      </ul>
+      <p>
+        At N=1 the advantage is small (upload + readback overhead dominates).
+        At N=10 the GPU is roughly 10× faster — it has done 10 passes while the
+        CPU was still on its first.
+      </p>
 
-    <h3>The wgpu pipeline (Rust → WASM)</h3>
-    <ul>
-      <li>Image pixels are packed into a GPU <strong>storage buffer</strong></li>
-      <li>A <strong>compute pipeline</strong> is created from the WGSL shader
-          with <code>layout: None</code> (wgpu auto-infers the bind group layout)</li>
-      <li><code>dispatch_workgroups(⌈w/16⌉, ⌈h/16⌉, 1)</code> launches one
-          16×16 workgroup per tile — 256 threads each</li>
-      <li>Results are copied to a <strong>staging buffer</strong> (CPU-readable)
-          and mapped asynchronously back to JavaScript</li>
-    </ul>
+      <h3>The wgpu pipeline</h3>
+      <ul>
+        <li>Two <strong>storage buffers</strong> (ping + pong) hold pixel data as
+            packed <code>u32</code> values</li>
+        <li>Even passes use <em>bg_even</em>: ping → pong; odd passes use
+            <em>bg_odd</em>: pong → ping</li>
+        <li>After N passes the result is in pong (N odd) or ping (N even)</li>
+        <li>One <code>copy_buffer_to_buffer</code> + <code>map_async</code>
+            reads the result back to JavaScript</li>
+      </ul>
+    </div>
   </div>
 
 </div>
